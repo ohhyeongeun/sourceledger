@@ -3,5 +3,6 @@ sourceledger.db
 *.db-shm
 *.db-wal
 /snapshots/
+report.md
 /-report.md
 /*-report.md
