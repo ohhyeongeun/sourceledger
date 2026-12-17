@@ -25,7 +25,10 @@ impl MockResponse {
     fn html(status_line: &'static str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status_line,
-            headers: vec![("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
+            headers: vec![(
+                "Content-Type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            )],
             body: body.into(),
             omit_content_length: false,
         }
@@ -34,7 +37,10 @@ impl MockResponse {
     fn text(status_line: &'static str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status_line,
-            headers: vec![("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
+            headers: vec![(
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            )],
             body: body.into(),
             omit_content_length: false,
         }
@@ -124,10 +130,7 @@ fn handle_connection(mut stream: TcpStream, handler: &dyn Fn(&str) -> MockRespon
         }
     }
 
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/");
+    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
     let resp = handler(path);
 
     let mut head = format!("HTTP/1.1 {}\r\nConnection: close\r\n", resp.status_line);
@@ -176,7 +179,12 @@ fn collect_blocks_loopback_by_default_and_allows_with_flag() {
     db::init_db(&mut conn).expect("init db");
 
     // Default (allow_private = false) must block loopback without creating snapshots/.
-    let blocked = collect(&mut conn, &snapshots, &server.url("/page"), &CollectOptions::default());
+    let blocked = collect(
+        &mut conn,
+        &snapshots,
+        &server.url("/page"),
+        &CollectOptions::default(),
+    );
     assert!(blocked.is_err());
     assert!(!snapshots.exists());
 
@@ -299,8 +307,13 @@ fn collect_rejects_404_unless_allow_error_status_is_set() {
             ..FetchOptions::default()
         },
     };
-    let id = collect(&mut conn, &snapshots, &server.url("/missing"), &allow_err_opts)
-        .expect("collect 404 with flag");
+    let id = collect(
+        &mut conn,
+        &snapshots,
+        &server.url("/missing"),
+        &allow_err_opts,
+    )
+    .expect("collect 404 with flag");
     let ev = db::get_evidence(&conn, id).expect("get").expect("row");
     assert_eq!(ev.http_status, Some(404));
     assert_eq!(ev.extracted_text, "Page removed");
@@ -475,14 +488,28 @@ fn cli_end_to_end_subcommands_and_verify_exit_codes() {
 
     // 4. `show 1 --format text` and `--format json`
     let show_text = Command::new(bin)
-        .args(["--db", db_path.to_str().unwrap(), "show", "1", "--format", "text"])
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "show",
+            "1",
+            "--format",
+            "text",
+        ])
         .output()
         .expect("run show text");
     assert!(show_text.status.success());
     assert!(String::from_utf8_lossy(&show_text.stdout).contains("Vessel Aurora sighted"));
 
     let show_json = Command::new(bin)
-        .args(["--db", db_path.to_str().unwrap(), "show", "1", "--format", "json"])
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "show",
+            "1",
+            "--format",
+            "json",
+        ])
         .output()
         .expect("run show json");
     assert!(show_json.status.success());

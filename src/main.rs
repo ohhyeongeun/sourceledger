@@ -208,10 +208,9 @@ fn run() -> AppResult<()> {
                 fail_count
             );
             if fail_count > 0 {
-                return Err(format!(
-                    "Integrity verification failed for {fail_count} record(s)"
-                )
-                .into());
+                return Err(
+                    format!("Integrity verification failed for {fail_count} record(s)").into(),
+                );
             }
         }
         Command::Report {

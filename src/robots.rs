@@ -59,14 +59,20 @@ pub fn is_path_disallowed(robots: &str, path: &str, user_agent: &str) -> bool {
     let groups = parse_groups(robots);
     let ua_lower = user_agent.trim().to_ascii_lowercase();
 
-    let has_specific = groups
-        .iter()
-        .any(|g| g.agents.iter().any(|a| agent_matches_specific(a, &ua_lower)));
+    let has_specific = groups.iter().any(|g| {
+        g.agents
+            .iter()
+            .any(|a| agent_matches_specific(a, &ua_lower))
+    });
 
     let applicable_rules: Vec<&Rule> = if has_specific {
         groups
             .iter()
-            .filter(|g| g.agents.iter().any(|a| agent_matches_specific(a, &ua_lower)))
+            .filter(|g| {
+                g.agents
+                    .iter()
+                    .any(|a| agent_matches_specific(a, &ua_lower))
+            })
             .flat_map(|g| g.rules.iter())
             .collect()
     } else {
@@ -221,15 +227,31 @@ mod tests {
     #[test]
     fn wildcard_disallow_matches_prefix() {
         let robots = "User-agent: *\nDisallow: /private/\n";
-        assert!(is_path_disallowed(robots, "/private/report", "sourceledger"));
-        assert!(!is_path_disallowed(robots, "/public/report", "sourceledger"));
+        assert!(is_path_disallowed(
+            robots,
+            "/private/report",
+            "sourceledger"
+        ));
+        assert!(!is_path_disallowed(
+            robots,
+            "/public/report",
+            "sourceledger"
+        ));
     }
 
     #[test]
     fn disallow_is_scoped_to_matching_group() {
         let robots = "User-agent: Googlebot\nDisallow: /\n\nUser-agent: *\nDisallow: /members/\n";
-        assert!(is_path_disallowed(robots, "/members/report", "sourceledger"));
-        assert!(!is_path_disallowed(robots, "/public/report", "sourceledger"));
+        assert!(is_path_disallowed(
+            robots,
+            "/members/report",
+            "sourceledger"
+        ));
+        assert!(!is_path_disallowed(
+            robots,
+            "/public/report",
+            "sourceledger"
+        ));
     }
 
     #[test]
@@ -252,7 +274,11 @@ Disallow: /
 User-agent: SourceLedger
 Disallow:
 ";
-        assert!(!is_path_disallowed(allow_specific, "/anything", "sourceledger"));
+        assert!(!is_path_disallowed(
+            allow_specific,
+            "/anything",
+            "sourceledger"
+        ));
 
         let deny_specific = "\
 User-agent: *
@@ -261,7 +287,11 @@ Allow: /
 User-agent: sourceledger
 Disallow: /blocked
 ";
-        assert!(is_path_disallowed(deny_specific, "/blocked/page", "sourceledger"));
+        assert!(is_path_disallowed(
+            deny_specific,
+            "/blocked/page",
+            "sourceledger"
+        ));
     }
 
     #[test]
@@ -275,7 +305,11 @@ Disallow: /tie
 Allow: /tie
 ";
         assert!(is_path_disallowed(robots, "/private/a", "sourceledger"));
-        assert!(!is_path_disallowed(robots, "/private/public/a", "sourceledger"));
+        assert!(!is_path_disallowed(
+            robots,
+            "/private/public/a",
+            "sourceledger"
+        ));
         assert!(is_path_disallowed(
             robots,
             "/private/public/internal/a",
