@@ -3,6 +3,17 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 const SELECT_COLUMNS: &str = "id, url, final_url, title, extracted_text, collected_at, sha256, \
      bytes, content_type, snapshot_path, case_label, http_status";
 
+/// Metadata-only columns for tabular listings. Deliberately excludes
+/// `extracted_text` so listing a large database does not load every
+/// collected body into memory.
+const SELECT_SUMMARY_COLUMNS: &str = "id, url, title, collected_at, http_status";
+
+const SEARCH_WHERE: &str = "title LIKE ?1 ESCAPE '\\'
+            OR url LIKE ?1 ESCAPE '\\'
+            OR final_url LIKE ?1 ESCAPE '\\'
+            OR COALESCE(case_label, '') LIKE ?1 ESCAPE '\\'
+            OR extracted_text LIKE ?1 ESCAPE '\\'";
+
 /// A stored OSINT evidence record in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
@@ -17,6 +28,16 @@ pub struct Evidence {
     pub content_type: Option<String>,
     pub snapshot_path: String,
     pub case_label: Option<String>,
+    pub http_status: Option<u16>,
+}
+
+/// Listing metadata for an evidence record, without the extracted body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceSummary {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub collected_at: String,
     pub http_status: Option<u16>,
 }
 
@@ -135,6 +156,31 @@ pub fn list_evidence(
     }
 }
 
+/// List evidence summaries (metadata only, no extracted bodies) ordered
+/// newest-first, optionally filtered by exact case label.
+pub fn list_evidence_summaries(
+    db: &Connection,
+    case_filter: Option<&str>,
+) -> rusqlite::Result<Vec<EvidenceSummary>> {
+    match case_filter {
+        Some(case_label) => {
+            let sql = format!(
+                "SELECT {SELECT_SUMMARY_COLUMNS} FROM evidence \
+                 WHERE case_label = ?1 ORDER BY id DESC"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let rows = stmt.query_map([case_label], row_to_summary)?;
+            rows.collect()
+        }
+        None => {
+            let sql = format!("SELECT {SELECT_SUMMARY_COLUMNS} FROM evidence ORDER BY id DESC");
+            let mut stmt = db.prepare(&sql)?;
+            let rows = stmt.query_map([], row_to_summary)?;
+            rows.collect()
+        }
+    }
+}
+
 /// List evidence records for a case ordered oldest-first (suitable for chronological reports).
 pub fn list_evidence_by_case_asc(
     db: &Connection,
@@ -157,19 +203,26 @@ pub fn list_all_evidence_asc(db: &Connection) -> rusqlite::Result<Vec<Evidence>>
 
 /// Search evidence records across title, URL, final URL, case label, and extracted text.
 pub fn search_evidence(db: &Connection, query: &str) -> rusqlite::Result<Vec<Evidence>> {
-    let escaped = escape_like_pattern(query);
-    let pattern = format!("%{escaped}%");
-    let sql = format!(
-        "SELECT {SELECT_COLUMNS} FROM evidence
-         WHERE title LIKE ?1 ESCAPE '\\'
-            OR url LIKE ?1 ESCAPE '\\'
-            OR final_url LIKE ?1 ESCAPE '\\'
-            OR COALESCE(case_label, '') LIKE ?1 ESCAPE '\\'
-            OR extracted_text LIKE ?1 ESCAPE '\\'
-         ORDER BY id DESC"
-    );
+    let pattern = format!("%{}%", escape_like_pattern(query));
+    let sql =
+        format!("SELECT {SELECT_COLUMNS} FROM evidence WHERE {SEARCH_WHERE} ORDER BY id DESC");
     let mut stmt = db.prepare(&sql)?;
     let rows = stmt.query_map([pattern], row_to_evidence)?;
+    rows.collect()
+}
+
+/// Like [`search_evidence`], but returns metadata only (no extracted bodies)
+/// for tabular listings. Matching still searches `extracted_text` in SQL.
+pub fn search_evidence_summaries(
+    db: &Connection,
+    query: &str,
+) -> rusqlite::Result<Vec<EvidenceSummary>> {
+    let pattern = format!("%{}%", escape_like_pattern(query));
+    let sql = format!(
+        "SELECT {SELECT_SUMMARY_COLUMNS} FROM evidence WHERE {SEARCH_WHERE} ORDER BY id DESC"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map([pattern], row_to_summary)?;
     rows.collect()
 }
 
@@ -185,6 +238,17 @@ fn escape_like_pattern(input: &str) -> String {
         }
     }
     out
+}
+
+fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<EvidenceSummary> {
+    let raw_status: Option<i64> = row.get(4)?;
+    Ok(EvidenceSummary {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        title: row.get(2)?,
+        collected_at: row.get(3)?,
+        http_status: raw_status.and_then(|code| u16::try_from(code).ok()),
+    })
 }
 
 fn row_to_evidence(row: &Row<'_>) -> rusqlite::Result<Evidence> {
@@ -254,6 +318,36 @@ mod tests {
         assert_eq!(filtered[0].id, id1);
 
         assert!(get_evidence(&db, 9999).expect("missing query").is_none());
+    }
+
+    #[test]
+    fn summaries_carry_listing_metadata_without_bodies() {
+        let mut db = Connection::open_in_memory().expect("in-memory db");
+        init_db(&mut db).expect("init schema");
+
+        let mut item = sample_new_evidence("Alpha Report", Some("case-a"));
+        item.extracted_text = "a very large extracted body";
+        let id1 = insert_evidence(&db, &item).expect("insert 1");
+        let id2 = insert_evidence(&db, &sample_new_evidence("Beta Report", Some("case-b")))
+            .expect("insert 2");
+
+        let summaries = list_evidence_summaries(&db, None).expect("list summaries");
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].id, id2);
+        assert_eq!(summaries[1].id, id1);
+        assert_eq!(summaries[1].title, "Alpha Report");
+        assert_eq!(summaries[1].url, "https://example.com/article");
+        assert_eq!(summaries[1].collected_at, "2026-01-01T00:00:00Z");
+        assert_eq!(summaries[1].http_status, Some(200));
+
+        let filtered = list_evidence_summaries(&db, Some("case-b")).expect("filtered summaries");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, id2);
+
+        // Summary search still matches extracted text in SQL.
+        let found = search_evidence_summaries(&db, "large extracted").expect("search summaries");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, id1);
     }
 
     #[test]

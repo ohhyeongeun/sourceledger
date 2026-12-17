@@ -147,10 +147,18 @@ fn run() -> AppResult<()> {
             let evidence_id = collect(&mut conn, &cli.snapshots, &url, &options)?;
             println!("Collected evidence #{evidence_id}");
         }
-        Command::List { case, format } => {
-            let records = db::list_evidence(&conn, case.as_deref())?;
-            print_record_list(&records, format);
-        }
+        Command::List { case, format } => match format {
+            // Table output uses metadata-only summaries so a large database
+            // does not load every extracted body into memory.
+            ListFormat::Table => {
+                let summaries = db::list_evidence_summaries(&conn, case.as_deref())?;
+                print!("{}", report::render_list_table(&summaries));
+            }
+            ListFormat::Json => {
+                let records = db::list_evidence(&conn, case.as_deref())?;
+                println!("{}", report::evidence_list_to_json(&records));
+            }
+        },
         Command::Show {
             evidence_id,
             format,
@@ -165,10 +173,16 @@ fn run() -> AppResult<()> {
                 ShowFormat::Json => println!("{}", report::evidence_to_json(&ev)),
             }
         }
-        Command::Search { query, format } => {
-            let records = db::search_evidence(&conn, &query)?;
-            print_record_list(&records, format);
-        }
+        Command::Search { query, format } => match format {
+            ListFormat::Table => {
+                let summaries = db::search_evidence_summaries(&conn, &query)?;
+                print!("{}", report::render_list_table(&summaries));
+            }
+            ListFormat::Json => {
+                let records = db::search_evidence(&conn, &query)?;
+                println!("{}", report::evidence_list_to_json(&records));
+            }
+        },
         Command::Verify { evidence_id } => {
             let results = verify_evidence(&conn, evidence_id)?;
             if results.is_empty() {
@@ -248,11 +262,4 @@ fn run() -> AppResult<()> {
     }
 
     Ok(())
-}
-
-fn print_record_list(records: &[db::Evidence], format: ListFormat) {
-    match format {
-        ListFormat::Table => print!("{}", report::render_list_table(records)),
-        ListFormat::Json => println!("{}", report::evidence_list_to_json(records)),
-    }
 }

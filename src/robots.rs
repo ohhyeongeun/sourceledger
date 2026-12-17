@@ -143,26 +143,22 @@ fn parse_groups(robots: &str) -> Vec<Group> {
                 }
                 current.agents.push(val.to_ascii_lowercase());
             }
-            "disallow" => {
-                if !current.agents.is_empty() {
-                    in_rules = true;
-                    if !val.is_empty() {
-                        current.rules.push(Rule {
-                            allow: false,
-                            pattern: val.to_string(),
-                        });
-                    }
+            "disallow" if !current.agents.is_empty() => {
+                in_rules = true;
+                if !val.is_empty() {
+                    current.rules.push(Rule {
+                        allow: false,
+                        pattern: val.to_string(),
+                    });
                 }
             }
-            "allow" => {
-                if !current.agents.is_empty() {
-                    in_rules = true;
-                    if !val.is_empty() {
-                        current.rules.push(Rule {
-                            allow: true,
-                            pattern: val.to_string(),
-                        });
-                    }
+            "allow" if !current.agents.is_empty() => {
+                in_rules = true;
+                if !val.is_empty() {
+                    current.rules.push(Rule {
+                        allow: true,
+                        pattern: val.to_string(),
+                    });
                 }
             }
             _ => {}

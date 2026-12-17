@@ -36,10 +36,13 @@ fn has_ancestor_tag(element: ElementRef<'_>, tag_name: &str) -> bool {
     false
 }
 
-/// Extract readable text from an HTML document using recursive DOM traversal.
+/// Extract readable text from an HTML document using iterative DOM traversal.
 ///
 /// Skips `script`, `style`, `noscript`, `nav`, `header`, `footer`, `svg`, and `template`
 /// subtrees completely and avoids duplicating nested element text.
+///
+/// The traversal uses an explicit heap-allocated stack instead of recursion, so
+/// deeply nested (untrusted) markup cannot overflow the call stack.
 pub fn extract_text(document: &Html) -> String {
     let root = Selector::parse("body")
         .ok()
@@ -53,41 +56,63 @@ pub fn extract_text(document: &Html) -> String {
     lines.join("\n")
 }
 
-fn collect_from_element(element: ElementRef<'_>, current: &mut String, lines: &mut Vec<String>) {
-    let tag = element.value().name();
-    if is_skipped_tag(tag) {
-        if is_skipped_block_tag(tag) {
-            flush_line(current, lines);
-        }
-        return;
-    }
+/// A pending traversal step: entering an element, emitting a text node, or
+/// exiting an element whose children have all been processed (`block`/`cell`
+/// mirror the enter-time classification so exit handling matches the former
+/// recursive version).
+enum TraversalStep<'a> {
+    Enter(ElementRef<'a>),
+    Text(&'a str),
+    Exit { block: bool, cell: bool },
+}
 
-    let block = is_block_tag(tag);
-    let cell = is_table_cell_tag(tag);
-    if block {
-        flush_line(current, lines);
-    } else if cell && !current.is_empty() {
-        current.push(' ');
-    }
-
-    for child in element.children() {
-        match child.value() {
-            Node::Text(text) => {
-                current.push_str(text);
-            }
-            Node::Element(_) => {
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    collect_from_element(child_el, current, lines);
+fn collect_from_element(root: ElementRef<'_>, current: &mut String, lines: &mut Vec<String>) {
+    let mut stack = vec![TraversalStep::Enter(root)];
+    while let Some(step) = stack.pop() {
+        match step {
+            TraversalStep::Exit { block, cell } => {
+                if block {
+                    flush_line(current, lines);
+                } else if cell && !current.is_empty() {
+                    current.push(' ');
                 }
             }
-            _ => {}
-        }
-    }
+            TraversalStep::Text(text) => {
+                current.push_str(text);
+            }
+            TraversalStep::Enter(element) => {
+                let tag = element.value().name();
+                if is_skipped_tag(tag) {
+                    if is_skipped_block_tag(tag) {
+                        flush_line(current, lines);
+                    }
+                    continue;
+                }
 
-    if block {
-        flush_line(current, lines);
-    } else if cell && !current.is_empty() {
-        current.push(' ');
+                let block = is_block_tag(tag);
+                let cell = is_table_cell_tag(tag);
+                if block {
+                    flush_line(current, lines);
+                } else if cell && !current.is_empty() {
+                    current.push(' ');
+                }
+
+                stack.push(TraversalStep::Exit { block, cell });
+                // Push children in reverse so they are visited in document order.
+                let children: Vec<_> = element.children().collect();
+                for child in children.into_iter().rev() {
+                    match child.value() {
+                        Node::Text(text) => stack.push(TraversalStep::Text(text)),
+                        Node::Element(_) => {
+                            if let Some(child_el) = ElementRef::wrap(child) {
+                                stack.push(TraversalStep::Enter(child_el));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -214,6 +239,29 @@ mod tests {
             text,
             "Primary finding in document.\nSecond paragraph\nAfter break"
         );
+    }
+
+    #[test]
+    fn extract_text_handles_deeply_nested_elements() {
+        // Run on a deliberately small stack: a recursive traversal needs a
+        // call frame per nesting level and overflows here, while the
+        // iterative traversal must not. (A much deeper document would also
+        // overflow a normal stack, but is slow to parse in debug builds.)
+        const DEPTH: usize = 3_000;
+        let mut html = String::from("<html><body>");
+        html.push_str(&"<div>".repeat(DEPTH));
+        html.push_str("deep finding");
+        html.push_str(&"</div>".repeat(DEPTH));
+        html.push_str("</body></html>");
+
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let doc = Html::parse_document(&html);
+                extract_text(&doc)
+            })
+            .expect("spawn small-stack thread");
+        assert_eq!(handle.join().expect("traversal thread"), "deep finding");
     }
 
     #[test]

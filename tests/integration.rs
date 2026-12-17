@@ -213,6 +213,48 @@ fn collect_blocks_loopback_by_default_and_allows_with_flag() {
 }
 
 #[test]
+fn collect_via_hostname_uses_validating_resolver_and_url_port() {
+    let server = MockServer::start(|path| match path {
+        "/robots.txt" => MockResponse::text("404 Not Found", ""),
+        "/page" => MockResponse::html(
+            "200 OK",
+            "<html><head><title>Named Host</title></head><body><p>via DNS</p></body></html>",
+        ),
+        _ => MockResponse::html("404 Not Found", ""),
+    });
+    // Hostname (not an IP literal), so reqwest must go through the custom
+    // validating resolver; the explicit URL port must reach the mock server.
+    let named_url = format!("http://localhost:{}/page", server.addr.port());
+
+    let dir = temp_workspace("named_host");
+    let snapshots = dir.join("snapshots");
+    let mut conn = Connection::open(dir.join("test.db")).expect("open db");
+    db::init_db(&mut conn).expect("init db");
+
+    let blocked = collect(
+        &mut conn,
+        &snapshots,
+        &named_url,
+        &CollectOptions::default(),
+    );
+    assert!(blocked.is_err());
+
+    let opts = CollectOptions {
+        case_label: None,
+        fetch: FetchOptions {
+            allow_private: true,
+            ..FetchOptions::default()
+        },
+    };
+    let id = collect(&mut conn, &snapshots, &named_url, &opts).expect("collect via hostname");
+    let ev = db::get_evidence(&conn, id).expect("get").expect("row");
+    assert_eq!(ev.title, "Named Host");
+    assert_eq!(ev.extracted_text, "via DNS");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn collect_follows_redirect_and_rechecks_robots_on_final_url() {
     let server = MockServer::start(|path| match path {
         "/robots.txt" => MockResponse::text(

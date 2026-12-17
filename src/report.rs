@@ -1,5 +1,5 @@
 use crate::AppResult;
-use crate::db::Evidence;
+use crate::db::{Evidence, EvidenceSummary};
 use crate::extract::truncate;
 use std::fmt::Write as _;
 use std::fs;
@@ -92,8 +92,7 @@ pub fn format_code_span(value: &str) -> String {
 
 fn format_markdown_url(url: &str) -> String {
     let sanitized = url
-        .replace('\r', "")
-        .replace('\n', "")
+        .replace(['\r', '\n'], "")
         .replace('<', "%3C")
         .replace('>', "%3E");
     format!("<{sanitized}>")
@@ -355,8 +354,8 @@ pub fn render_show_text(ev: &Evidence, snippet_chars: usize) -> String {
     out
 }
 
-/// Format a tabular listing of evidence records.
-pub fn render_list_table(records: &[Evidence]) -> String {
+/// Format a tabular listing of evidence summaries (metadata only).
+pub fn render_list_table(records: &[EvidenceSummary]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -429,7 +428,7 @@ mod tests {
     #[test]
     fn single_and_case_reports_render_properly() {
         let e1 = sample_evidence(1, "First <Finding>", Some("case-alpha"));
-        let single = render_markdown_report(&[e1.clone()], None);
+        let single = render_markdown_report(std::slice::from_ref(&e1), None);
         assert!(single.contains("# OSINT Evidence Report"));
         assert!(single.contains("**Case:** case-alpha"));
         assert!(single.contains("## Evidence #1: First \\<Finding\\>"));

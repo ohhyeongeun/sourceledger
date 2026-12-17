@@ -1,9 +1,14 @@
 use crate::{AppResult, DEFAULT_TIMEOUT_SECS, MAX_BODY_BYTES, USER_AGENT, robots};
 use reqwest::blocking::{Client, Response};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header;
 use reqwest::redirect::Policy;
+use std::future::Future;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -133,6 +138,12 @@ pub fn validate_url(url: &Url, allow_private: bool) -> Result<(), String> {
 }
 
 /// Validate URL scheme, host, and (when `!allow_private`) every DNS-resolved IP address.
+///
+/// Note: a standalone pre-check like this cannot by itself prevent DNS
+/// rebinding, because a later lookup could return different addresses.
+/// `fetch_page` therefore does not rely on it; it installs
+/// `ValidatingResolver` so the addresses reqwest actually connects to are
+/// the ones that were validated.
 pub fn validate_url_and_resolve(url: &Url, allow_private: bool) -> Result<(), String> {
     validate_url(url, allow_private)?;
     if allow_private {
@@ -140,22 +151,111 @@ pub fn validate_url_and_resolve(url: &Url, allow_private: bool) -> Result<(), St
     }
 
     if let Some(Host::Domain(domain)) = url.host() {
-        let port = url.port_or_known_default().unwrap_or(80);
-        let addrs = (domain, port)
-            .to_socket_addrs()
-            .map_err(|err| format!("Failed to resolve host '{domain}': {err}"))?;
-        for addr in addrs {
+        resolve_and_validate(domain, allow_private)?;
+    }
+
+    Ok(())
+}
+
+/// Resolve `host` and, unless `allow_private`, reject the result if any
+/// resolved address is private or reserved (fail closed on mixed answers).
+fn resolve_and_validate(host: &str, allow_private: bool) -> Result<Vec<SocketAddr>, String> {
+    // Port 0 is replaced by reqwest with the URL's explicit port, or the
+    // scheme's conventional port when the URL has none.
+    let addrs: Vec<SocketAddr> = (host, 0)
+        .to_socket_addrs()
+        .map_err(|err| format!("Failed to resolve host '{host}': {err}"))?
+        .collect();
+    validate_resolved_addrs(host, addrs, allow_private)
+}
+
+fn validate_resolved_addrs(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    if addrs.is_empty() {
+        return Err(format!("Host '{host}' resolved to no addresses"));
+    }
+    if !allow_private {
+        for addr in &addrs {
             if is_private_or_reserved_ip(addr.ip()) {
                 return Err(format!(
-                    "Host '{domain}' resolved to private or reserved IP {} \
+                    "Host '{host}' resolved to private or reserved IP {} \
                      (pass --allow-private to override)",
                     addr.ip()
                 ));
             }
         }
     }
+    Ok(addrs)
+}
 
-    Ok(())
+/// DNS resolver installed on the reqwest client so that validation happens
+/// on the exact addresses used for each connection (initial request,
+/// `robots.txt`, and every redirect hop), closing the DNS-rebinding /
+/// TOCTOU gap between a pre-flight lookup and reqwest's own lookup.
+#[derive(Debug)]
+struct ValidatingResolver {
+    allow_private: bool,
+}
+
+impl Resolve for ValidatingResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let allow_private = self.allow_private;
+        // getaddrinfo is blocking; run it off the async runtime thread.
+        Box::pin(LookupFuture::spawn(move || {
+            resolve_and_validate(&host, allow_private)
+        }))
+    }
+}
+
+/// Minimal future bridging a blocking lookup on a worker thread back into
+/// reqwest's async resolver interface.
+struct LookupFuture {
+    rx: mpsc::Receiver<Result<Vec<SocketAddr>, String>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl LookupFuture {
+    fn spawn<F>(lookup: F) -> Self
+    where
+        F: FnOnce() -> Result<Vec<SocketAddr>, String> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let worker_waker = Arc::clone(&waker);
+        std::thread::spawn(move || {
+            let _ = tx.send(lookup());
+            if let Some(waker) = lock_waker(&worker_waker).take() {
+                waker.wake();
+            }
+        });
+        Self { rx, waker }
+    }
+}
+
+fn lock_waker(slot: &Mutex<Option<Waker>>) -> std::sync::MutexGuard<'_, Option<Waker>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Future for LookupFuture {
+    type Output = Result<Addrs, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Register the waker before the final check so a lookup completing
+        // concurrently cannot be missed (the worker sends before waking).
+        *lock_waker(&self.waker) = Some(cx.waker().clone());
+        match self.rx.try_recv() {
+            Ok(Ok(addrs)) => Poll::Ready(Ok(Box::new(addrs.into_iter()) as Addrs)),
+            Ok(Err(err)) => Poll::Ready(Err(err.into())),
+            Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Poll::Ready(Err("DNS lookup thread terminated".into()))
+            }
+        }
+    }
 }
 
 fn build_redirect_policy(allow_private: bool) -> Policy {
@@ -163,7 +263,9 @@ fn build_redirect_policy(allow_private: bool) -> Policy {
         if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error(format!("Too many redirects (limit {MAX_REDIRECTS})"));
         }
-        if let Err(err) = validate_url_and_resolve(attempt.url(), allow_private) {
+        // Syntactic check only: ValidatingResolver validates the addresses
+        // actually connected to for this redirect hop.
+        if let Err(err) = validate_url(attempt.url(), allow_private) {
             return attempt.error(err);
         }
         attempt.follow()
@@ -174,12 +276,17 @@ fn build_redirect_policy(allow_private: bool) -> Policy {
 /// status verification, case-insensitive `Content-Type` checking, and bounded streaming reads.
 pub fn fetch_page(raw_url: &str, options: &FetchOptions) -> AppResult<FetchedPage> {
     let url = Url::parse(raw_url)?;
-    validate_url_and_resolve(&url, options.allow_private)?;
+    validate_url(&url, options.allow_private)?;
 
     let client = Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(options.timeout_secs))
         .redirect(build_redirect_policy(options.allow_private))
+        // Validate DNS answers at connection time (see ValidatingResolver)
+        // instead of trusting a separate pre-flight lookup.
+        .dns_resolver(Arc::new(ValidatingResolver {
+            allow_private: options.allow_private,
+        }))
         .build()?;
 
     robots::check_robots(&client, &url)?;
@@ -319,6 +426,58 @@ mod tests {
         // Non-HTTP schemes remain blocked even with allow_private = true.
         let file_url = Url::parse("file:///tmp/x").expect("valid url");
         assert!(validate_url(&file_url, true).is_err());
+    }
+
+    #[test]
+    fn resolved_addrs_validation_fails_closed() {
+        let public: SocketAddr = "93.184.216.34:0".parse().expect("addr");
+        let loopback: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let metadata: SocketAddr = "169.254.169.254:0".parse().expect("addr");
+
+        assert_eq!(
+            validate_resolved_addrs("example.com", vec![public], false).expect("public ok"),
+            vec![public]
+        );
+        // A single private address in the answer poisons the whole result,
+        // so a rebinding answer cannot slip a private target past validation.
+        assert!(validate_resolved_addrs("evil.example", vec![public, loopback], false).is_err());
+        assert!(validate_resolved_addrs("evil.example", vec![metadata], false).is_err());
+        assert!(validate_resolved_addrs("empty.example", Vec::new(), false).is_err());
+        assert!(validate_resolved_addrs("empty.example", Vec::new(), true).is_err());
+        assert_eq!(
+            validate_resolved_addrs("localhost", vec![loopback], true).expect("allow-private"),
+            vec![loopback]
+        );
+    }
+
+    #[test]
+    fn validating_resolver_rejects_loopback_at_connection_time() {
+        fn resolve_blocking(allow_private: bool, host: &str) -> Result<Vec<SocketAddr>, String> {
+            let resolver = ValidatingResolver { allow_private };
+            let name: Name = host.parse().expect("valid DNS name");
+            let mut resolving = resolver.resolve(name);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                match resolving.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(addrs)) => return Ok(addrs.collect()),
+                    Poll::Ready(Err(err)) => return Err(err.to_string()),
+                    Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        }
+
+        // The resolver reqwest actually connects through must refuse a name
+        // that resolves to loopback, not just a discarded pre-flight lookup.
+        let rejected = resolve_blocking(false, "localhost");
+        assert!(
+            rejected.is_err(),
+            "expected localhost to be rejected, got {rejected:?}"
+        );
+
+        let allowed = resolve_blocking(true, "localhost").expect("allow-private resolves");
+        assert!(!allowed.is_empty());
+        assert!(allowed.iter().all(|addr| addr.ip().is_loopback()));
     }
 
     #[test]
