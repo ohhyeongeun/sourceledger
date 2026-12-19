@@ -4,25 +4,25 @@
 
 ## MVP features
 
-- Collects HTTP/HTTPS HTML pages
-- Honors `robots.txt` `Disallow` rules for the `*` user-agent
-- Limits responses to 10 MiB
-- Preserves the original HTML snapshot
+- Collects public HTTP/HTTPS HTML pages (blocks loopback, private, link-local, and metadata IPs across redirects)
+- Honors `robots.txt` `Disallow` rules for the `*` user-agent (fail-closed on server/network errors)
+- Streams and caps responses at 10 MiB with connect/request timeouts
+- Preserves the original HTML snapshot atomically
 - Stores URL, collection time, size, content type, and SHA-256 hash in SQLite
-- Extracts page text and title
-- Generates Markdown evidence reports
+- Extracts visible page text and title while excluding `script`, `style`, `nav`, `header`, `footer`, and `noscript` subtrees
+- Generates escaped Markdown evidence reports
 
 ## Build
 
-```powers
+```powershell
 cargo build --release
 ```
 
 ## Usage
 
-```powers
+```powershell
 sourceledger collect "https://example.com/" --case "Example investigation"
-sourceledger list
+sourceledger list --limit 50
 sourceledger report 1 --output report.md
 ```
 
