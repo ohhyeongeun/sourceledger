@@ -1,8 +1,8 @@
 use chrono::{SecondsFormat, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::blocking::{Client, Response};
 use reqwest::header;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use scraper::{Html, Selector};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -46,6 +46,22 @@ enum Command {
         #[arg(short, long, default_value = "report.md")]
         output: PathBuf,
     },
+    /// Generate a sourced South and/or North Korea country profile
+    Profile {
+        /// Country to include
+        #[arg(value_enum, default_value = "both")]
+        country: ProfileCountry,
+        /// Output Markdown file
+        #[arg(short, long, default_value = "country-profile.md")]
+        output: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum ProfileCountry {
+    Both,
+    SouthKorea,
+    NorthKorea,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,8 +76,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Collected evidence #{evidence_id}");
         }
         Command::List => list_evidence(&db)?,
-        Command::Report { evidence_id, output } => {
+        Command::Report {
+            evidence_id,
+            output,
+        } => {
             write_report(&db, evidence_id, &output)?;
+            println!("Wrote {}", output.display());
+        }
+        Command::Profile { country, output } => {
+            write_profile(country, &output)?;
             println!("Wrote {}", output.display());
         }
     }
@@ -183,10 +206,7 @@ fn check_content_length(response: &Response) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-fn check_robots(
-    client: &Client,
-    url: &Url,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn check_robots(client: &Client, url: &Url) -> Result<(), Box<dyn std::error::Error>> {
     let mut robots_url = url.clone();
     robots_url.set_path("/robots.txt");
     robots_url.set_query(None);
@@ -267,9 +287,8 @@ fn normalize_whitespace(text: &str) -> String {
 }
 
 fn list_evidence(db: &Connection) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stmt = db.prepare(
-        "SELECT id, collected_at, title, url FROM evidence ORDER BY id DESC",
-    )?;
+    let mut stmt =
+        db.prepare("SELECT id, collected_at, title, url FROM evidence ORDER BY id DESC")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -321,8 +340,18 @@ fn write_report(
         },
     )?;
 
-    let (source_url, final_url, extracted_text, collected_at, sha256, bytes,
-         content_type, snapshot_path, case_label, title) = evidence;
+    let (
+        source_url,
+        final_url,
+        extracted_text,
+        collected_at,
+        sha256,
+        bytes,
+        content_type,
+        snapshot_path,
+        case_label,
+        title,
+    ) = evidence;
 
     let mut report = String::new();
     report.push_str("# OSINT Evidence Report\n\n");
@@ -344,11 +373,82 @@ fn write_report(
     report.push_str(&extracted_text);
     report.push_str("\n\n## Method and limitations\n\n");
     report.push_str("- Collected from the public HTTP response allowed by robots.txt.\n");
-    report.push_str("- HTML text was extracted automatically and may omit layout, images, or embedded media.\n");
+    report.push_str(
+        "- HTML text was extracted automatically and may omit layout, images, or embedded media.\n",
+    );
     report.push_str("- Verify claims against the preserved snapshot and the original source.\n");
 
     fs::write(output, report)?;
     Ok(())
+}
+
+fn write_profile(country: ProfileCountry, output: &Path) -> std::io::Result<()> {
+    fs::write(output, profile_markdown(country))
+}
+
+fn profile_markdown(country: ProfileCountry) -> String {
+    let mut report = String::from(
+        "# Korea Country Profiles\n\n\
+         A source-attributed snapshot (sources checked 2026-12-24). Each figure is labeled \
+         with its reference year; estimates and state-reported claims are identified explicitly. \
+         Values from different years or methodologies are not directly comparable.\n\n",
+    );
+
+    if matches!(country, ProfileCountry::Both | ProfileCountry::SouthKorea) {
+        report.push_str(
+            "## Republic of Korea (South Korea)\n\n\
+             ### Geography\n\n\
+             - Area: approximately 100,459 km^2 (2025), south of the Military Demarcation Line. \
+             [Source: Korea.net, Overview of Korea](https://www.korea.net/AboutKorea/OverviewofKorea)\n\n\
+             ### Population\n\n\
+             - 51,751,065 (2024). \
+             [Source: World Bank, population indicator](https://data.worldbank.org/indicator/SP.POP.TOTL?locations=KR)\n\n\
+             ### Government\n\n\
+             - The Constitution describes the Republic of Korea as a democratic republic \
+             (Article 1). \
+             [Source: Korean Law Information Center, Constitution of the Republic of Korea](https://www.law.go.kr/LSW/eng/engLsInfoR.do?lsiSeq=61603)\n\n\
+             ### Economy\n\n\
+             - GDP: approximately US$1.881 trillion (current US$, 2024). \
+             [Source: World Bank, GDP indicator](https://data.worldbank.org/indicator/NY.GDP.MKTP.CD?locations=KR)\n\n",
+        );
+    }
+
+    if matches!(country, ProfileCountry::Both | ProfileCountry::NorthKorea) {
+        report.push_str(
+            "## Democratic People's Republic of Korea (North Korea)\n\n\
+             ### Geography\n\n\
+             - Area: 120,538 km^2 (2014 reference in the cited profile); this source does not \
+             provide a more recent dated area figure. \
+             [Source: UNData, country profile](https://data.un.org/CountryProfile.aspx/en/index.html/_Docs/en/CountryProfile.aspx?crName=Democratic%20People's%20Republic%20of%20Korea)\n\n\
+             ### Population\n\n\
+             - Approximately 25.865 million (2024), calculated by adding the KOSIS male \
+             (12.678 million) and female (13.187 million) estimates. This is a published \
+             statistical estimate, not a direct census count. \
+             [Source: Statistics Korea KOSIS, North Korea statistics](https://kosis.kr/bukhan/nkStats/nkStatsIdctChart.do?num=2&listNm=%EC%9D%B8%EA%B5%AC)\n\n\
+             ### Government\n\n\
+             - A DPRK-authored report submitted to the UN described its political system as \
+             \"socialist democratic republicanism\" (2019). This is the state's own description, \
+             not an independent assessment; a current independently verified characterization \
+             is not provided here. \
+             [Source: DPRK report to the UN, core document](https://digitallibrary.un.org/record/3823046/files/HRI_CORE_PRK_2019-EN.pdf)\n\n\
+             ### Economy\n\n\
+             - Nominal GDP: 43,678.9 billion South Korean won (2024 estimate). \
+             [Source: Statistics Korea KOSIS, North Korea statistics](https://kosis.kr/bukhan/nkStats/nkStatsIdctChart.do?menuId=M_01_02&listNm=%EA%B5%AD%EB%AF%BC%EA%B3%84%EC%A0%95)\n\
+             - Real GDP growth: 3.7% year over year (2024 estimate, published 2025). \
+             [Source: Bank of Korea, GDP estimates for North Korea in 2024](https://www.bok.or.kr/eng/bbs/E0000634/view.do?nttId=10093293&menuNo=400423&relate=Y&depth=400423&programType=newsDataEng)\n\n",
+        );
+    }
+
+    report.push_str(
+        "## Limitations\n\n\
+         - North Korean population and economic figures are estimates; independent \
+         verification is limited.\n\
+         - The North Korean government description is attributed to a state-authored \
+         UN submission and should not be read as an independent evaluation.\n\
+         - No more recent dated North Korean area figure or independently verified current \
+         government characterization is asserted in this profile.\n",
+    );
+    report
 }
 
 #[cfg(test)]
@@ -374,5 +474,26 @@ mod tests {
             normalize_whitespace("  Evidence \n  from multiple\tlines  "),
             "Evidence from multiple lines"
         );
+    }
+
+    #[test]
+    fn north_korea_profile_labels_estimates_and_uncertainty() {
+        let report = profile_markdown(ProfileCountry::NorthKorea);
+
+        assert!(report.contains("25.865 million (2024)"));
+        assert!(report.contains("published statistical estimate, not a direct census count"));
+        assert!(report.contains("not an independent assessment"));
+        assert!(report.contains("No more recent dated North Korean area figure"));
+        assert!(!report.contains("## Republic of Korea (South Korea)"));
+    }
+
+    #[test]
+    fn combined_profile_contains_both_profiles_and_primary_sources() {
+        let report = profile_markdown(ProfileCountry::Both);
+
+        assert!(report.contains("## Republic of Korea (South Korea)"));
+        assert!(report.contains("## Democratic People's Republic of Korea (North Korea)"));
+        assert!(report.contains("https://www.bok.or.kr/"));
+        assert!(report.contains("https://www.korea.net/"));
     }
 }
