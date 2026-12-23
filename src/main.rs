@@ -1,5 +1,5 @@
 use chrono::{SecondsFormat, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::blocking::{Client, Response};
 use reqwest::header;
 use rusqlite::{params, Connection};
@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
+
+mod profiles;
 
 const USER_AGENT: &str = "sourceledger/0.1 (evidence-collection)";
 const MAX_BODY_BYTES: u64 = 10 * 1024 * 1024;
@@ -46,10 +48,42 @@ enum Command {
         #[arg(short, long, default_value = "report.md")]
         output: PathBuf,
     },
+    /// Generate sourced country profiles from public World Bank data
+    Profile {
+        /// Country to include (kor, prk, or both)
+        #[arg(short, long, value_enum, default_value = "both")]
+        country: ProfileCountry,
+        /// Output Markdown file
+        #[arg(short, long, default_value = "profiles.md")]
+        output: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProfileCountry {
+    Kor,
+    Prk,
+    Both,
+}
+
+impl ProfileCountry {
+    fn codes(self) -> &'static [&'static str] {
+        match self {
+            Self::Kor => &["KOR"],
+            Self::Prk => &["PRK"],
+            Self::Both => &["KOR", "PRK"],
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Command::Profile { country, output } = &cli.command {
+        profiles::write_profiles(country.codes(), output)?;
+        println!("Wrote {}", output.display());
+        return Ok(());
+    }
+
     let mut db = Connection::open(&cli.db)?;
     init_db(&mut db)?;
     fs::create_dir_all(&cli.snapshots)?;
@@ -64,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write_report(&db, evidence_id, &output)?;
             println!("Wrote {}", output.display());
         }
+        Command::Profile { .. } => unreachable!("profile command is handled before database setup"),
     }
     Ok(())
 }
