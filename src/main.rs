@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
 
+mod ach;
 mod audit;
 
 const USER_AGENT: &str = "sourceledger/0.1 (evidence-collection)";
@@ -86,6 +87,14 @@ enum Command {
         #[arg(long)]
         boundary_usage_terms: Option<String>,
     },
+    /// Render a local Analysis of Competing Hypotheses (ACH) case file
+    Ach {
+        /// User-authored JSON case file (read locally; never uploaded)
+        input: PathBuf,
+        /// Markdown report output
+        #[arg(short, long, default_value = "ach-report.md")]
+        output: PathBuf,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -141,6 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             boundary_source_url,
             boundary_usage_terms,
         })?,
+        Command::Ach { input, output } => ach::run(&input, &output)?,
     }
     Ok(())
 }

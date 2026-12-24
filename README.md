@@ -13,6 +13,7 @@
 - Generates Markdown evidence reports
 - Audits user-provided CSV files locally for schedule and optional coordinate/boundary consistency
 - Writes a JSON audit report with file hashes, rule version, run time, and user-declared provenance
+- Renders local analyst-authored ACH case files as non-probabilistic hypothesis-matrix reports
 
 ## Build
 
@@ -92,6 +93,57 @@ Matching `boundaries.geojson` example (a simple rectangular polygon for illustra
 Point-in-polygon checks use planar longitude/latitude coordinates and are not geodesic; they are not suitable for interpreting boundary geometry across the antimeridian.
 
 See [SOURCE-NOTICE.md](SOURCE-NOTICE.md) for implementation provenance and inspiration.
+
+## Local ACH worksheet
+
+`ach` renders an analyst-authored JSON case file as a Markdown Analysis of Competing Hypotheses worksheet. It only reads local input and writes a local report; it does not collect evidence or contact source URLs.
+
+```powers
+sourceledger ach case.json --output ach-report.md
+```
+
+The case file uses schema version 1. Each evidence item records its description, source identifier, analyst-entered source credibility/quality assessment, optional user-supplied URL, and optional original excerpt. For every evidence/hypothesis pair, enter `consistent`, `inconsistent`, `neutral`, or `unassessed`, plus the analyst's rationale. Omitted pairs appear as unassessed. Assumptions, uncertainties, and information gaps are listed separately.
+
+```json
+{
+  "schema_version": 1,
+  "title": "Example case",
+  "analyst": "Analyst name",
+  "assumptions": ["The supplied record is authentic; this has not been independently verified."],
+  "uncertainties": ["The publication date is based on the source's own metadata."],
+  "information_gaps": ["No independent confirmation of the reported timing."],
+  "hypotheses": [
+    {"id": "H1", "statement": "The reported event occurred as described."},
+    {"id": "H2", "statement": "The report reflects a misunderstanding."}
+  ],
+  "evidence": [
+    {
+      "id": "E1",
+      "description": "A contemporaneous public statement",
+      "source": "Organization statement, 2026-01-15",
+      "source_credibility": "Origin not independently verified; treat cautiously.",
+      "source_url": "https://example.org/statement",
+      "excerpt": "Relevant passage entered by the analyst."
+    }
+  ],
+  "assessments": [
+    {
+      "evidence_id": "E1",
+      "hypothesis_id": "H1",
+      "assessment": "consistent",
+      "rationale": "The timing aligns, but the statement does not independently establish the event."
+    },
+    {
+      "evidence_id": "E1",
+      "hypothesis_id": "H2",
+      "assessment": "neutral",
+      "rationale": "This item does not distinguish between the hypotheses."
+    }
+  ]
+}
+```
+
+The matrix preserves analyst judgments and source references; it does not rank hypotheses, select an answer, calculate confidence, or turn counts of consistent/inconsistent evidence into a probability. Source credibility/quality assessments are free-text analyst judgments, not verified or scored by the tool. Use the worksheet to examine contradictions, source quality, assumptions, alternative explanations, uncertainty, and gaps. URLs and excerpts are recorded as supplied, not verified. This is an independent, general-purpose worksheet, not an official intelligence product or a claim of compliance with any government standard. See [SOURCE-NOTICE.md](SOURCE-NOTICE.md) for the public references and attribution details.
 
 Use only with sources and scopes you are authorized to collect. A robots.txt check is not a substitute for applicable law or system owner policy.
 
