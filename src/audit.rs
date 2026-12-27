@@ -206,10 +206,16 @@ pub fn run(options: AuditOptions) -> Result<(), Box<dyn Error>> {
     if let Some(column) = &options.schedule_column {
         checks.push(format!("schedule:{column}"));
     }
-    if let Some((latitude, longitude, admin)) = coordinate_indexes {
-        checks.push(format!(
-            "coordinate-boundary:{latitude},{longitude},{admin}"
-        ));
+    if coordinate_indexes.is_some() {
+        if let (Some(latitude), Some(longitude), Some(admin)) = (
+            &options.latitude_column,
+            &options.longitude_column,
+            &options.admin_column,
+        ) {
+            checks.push(format!(
+                "coordinate-boundary:{latitude},{longitude},{admin}"
+            ));
+        }
     }
     let report = AuditReport {
         schema_version: 1,
@@ -491,17 +497,25 @@ fn parse_boundaries(bytes: &[u8], name_property: &str) -> Result<Vec<Boundary>, 
             .ok_or_else(|| format!("Feature {} has no coordinates", feature_index + 1))?;
         let polygons = match geometry_type {
             "Polygon" => vec![parse_polygon(coordinates, feature_index + 1)?],
-            "MultiPolygon" => coordinates
-                .as_array()
-                .ok_or_else(|| {
+            "MultiPolygon" => {
+                let raw_polygons = coordinates.as_array().ok_or_else(|| {
                     format!(
                         "Feature {} MultiPolygon coordinates must be an array",
                         feature_index + 1
                     )
-                })?
-                .iter()
-                .map(|polygon| parse_polygon(polygon, feature_index + 1))
-                .collect::<Result<_, _>>()?,
+                })?;
+                if raw_polygons.is_empty() {
+                    return Err(format!(
+                        "Feature {} MultiPolygon coordinates must contain at least one polygon",
+                        feature_index + 1
+                    )
+                    .into());
+                }
+                raw_polygons
+                    .iter()
+                    .map(|polygon| parse_polygon(polygon, feature_index + 1))
+                    .collect::<Result<_, _>>()?
+            }
             _ => {
                 return Err(format!(
                     "Feature {} uses unsupported geometry {geometry_type:?}; use Polygon or MultiPolygon",
@@ -705,6 +719,18 @@ mod tests {
     }
 
     #[test]
+    fn boundaries_reject_empty_multipolygon_coordinates() {
+        let Err(error) = parse_boundaries(
+            br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Example"},"geometry":{"type":"MultiPolygon","coordinates":[]}}]}"#,
+            "name",
+        ) else {
+            panic!("empty MultiPolygon coordinates must be rejected");
+        };
+        let error = error.to_string();
+        assert!(error.contains("at least one polygon"), "{error}");
+    }
+
+    #[test]
     fn coordinates_must_be_finite_and_within_geographic_ranges() {
         assert!(parse_coordinate("37.5", "127.0").is_ok());
         assert!(parse_coordinate("91", "127").is_err());
@@ -784,6 +810,10 @@ mod tests {
         let report: Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
         assert_eq!(report["status"], "findings");
         assert_eq!(report["findings"][0]["code"], "coordinate_area_mismatch");
+        assert_eq!(
+            report["checks"][0],
+            "coordinate-boundary:lat,lon,district"
+        );
 
         fs::remove_dir_all(directory).unwrap();
     }

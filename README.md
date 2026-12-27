@@ -17,13 +17,13 @@
 
 ## Build
 
-```powers
+```powershell
 cargo build --release
 ```
 
 ## Usage
 
-```powers
+```powershell
 sourceledger collect "https://example.com/" --case "Example investigation"
 sourceledger list
 sourceledger report 1 --output report.md
@@ -35,7 +35,7 @@ The default database is `sourceledger.db` and snapshots are stored in `snapshots
 
 `audit-csv` reads the CSV and optional boundary file from local disk only. It does not download datasets, contact source URLs, or upload input data. Provide one or both audit types:
 
-```powers
+```powershell
 sourceledger audit-csv events.csv `
   --schedule-column "공연기간" `
   --source-url "https://data.example.org/events.csv" `
@@ -53,7 +53,7 @@ ISO dates (`YYYY-MM-DD`), Korean weekday ranges (`월~금`, including ranges tha
 
 Coordinate checks require all three columns and a user-provided GeoJSON `FeatureCollection` containing `Polygon` or `MultiPolygon` features. The administrative name must exactly match the configured feature property (default `name`), and coordinates use GeoJSON order (longitude, latitude):
 
-```powers
+```powershell
 sourceledger audit-csv events.csv `
   --latitude-column latitude --longitude-column longitude `
   --admin-column district --boundaries boundaries.geojson `
@@ -98,7 +98,7 @@ See [SOURCE-NOTICE.md](SOURCE-NOTICE.md) for implementation provenance and inspi
 
 `ach` renders an analyst-authored JSON case file as a Markdown Analysis of Competing Hypotheses worksheet. It only reads local input and writes a local report; it does not collect evidence or contact source URLs.
 
-```powers
+```powershell
 sourceledger ach case.json --output ach-report.md
 ```
 
