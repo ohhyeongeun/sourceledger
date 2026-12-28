@@ -2,12 +2,15 @@ use chrono::{SecondsFormat, Utc};
 use clap::{Parser, Subcommand};
 use reqwest::blocking::{Client, Response};
 use reqwest::header;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use scraper::{Html, Selector};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
+
+mod ach;
+mod audit;
 
 const USER_AGENT: &str = "sourceledger/0.1 (evidence-collection)";
 const MAX_BODY_BYTES: u64 = 10 * 1024 * 1024;
@@ -46,24 +49,108 @@ enum Command {
         #[arg(short, long, default_value = "report.md")]
         output: PathBuf,
     },
+    /// Audit a local CSV and write a provenance-rich JSON report
+    AuditCsv {
+        /// CSV file to audit (read locally; never uploaded)
+        input: PathBuf,
+        /// JSON report output
+        #[arg(short, long, default_value = "audit-report.json")]
+        output: PathBuf,
+        /// Column containing schedule blocks such as YYYY.MM.DD~YYYY.MM.DD (월~금)
+        #[arg(long)]
+        schedule_column: Option<String>,
+        /// Latitude column (requires longitude, administrative column, and boundaries)
+        #[arg(long)]
+        latitude_column: Option<String>,
+        /// Longitude column
+        #[arg(long)]
+        longitude_column: Option<String>,
+        /// Administrative-area column
+        #[arg(long)]
+        admin_column: Option<String>,
+        /// User-provided GeoJSON FeatureCollection (Polygon/MultiPolygon only)
+        #[arg(long)]
+        boundaries: Option<PathBuf>,
+        /// Feature property holding the administrative-area name
+        #[arg(long, default_value = "name")]
+        boundary_name_property: String,
+        /// User-declared source URL for the CSV
+        #[arg(long)]
+        source_url: Option<String>,
+        /// User-declared license or usage terms for the CSV
+        #[arg(long)]
+        usage_terms: Option<String>,
+        /// User-declared source URL for the GeoJSON boundary file
+        #[arg(long)]
+        boundary_source_url: Option<String>,
+        /// User-declared license or usage terms for the boundary file
+        #[arg(long)]
+        boundary_usage_terms: Option<String>,
+    },
+    /// Render a local Analysis of Competing Hypotheses (ACH) case file
+    Ach {
+        /// User-authored JSON case file (read locally; never uploaded)
+        input: PathBuf,
+        /// Markdown report output
+        #[arg(short, long, default_value = "ach-report.md")]
+        output: PathBuf,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let mut db = Connection::open(&cli.db)?;
-    init_db(&mut db)?;
-    fs::create_dir_all(&cli.snapshots)?;
-
     match cli.command {
         Command::Collect { url, case } => {
+            let mut db = Connection::open(&cli.db)?;
+            init_db(&mut db)?;
+            fs::create_dir_all(&cli.snapshots)?;
             let evidence_id = collect(&mut db, &cli.snapshots, &url, case.as_deref())?;
             println!("Collected evidence #{evidence_id}");
         }
-        Command::List => list_evidence(&db)?,
-        Command::Report { evidence_id, output } => {
+        Command::List => {
+            let mut db = Connection::open(&cli.db)?;
+            init_db(&mut db)?;
+            fs::create_dir_all(&cli.snapshots)?;
+            list_evidence(&db)?;
+        }
+        Command::Report {
+            evidence_id,
+            output,
+        } => {
+            let mut db = Connection::open(&cli.db)?;
+            init_db(&mut db)?;
+            fs::create_dir_all(&cli.snapshots)?;
             write_report(&db, evidence_id, &output)?;
             println!("Wrote {}", output.display());
         }
+        Command::AuditCsv {
+            input,
+            output,
+            schedule_column,
+            latitude_column,
+            longitude_column,
+            admin_column,
+            boundaries,
+            boundary_name_property,
+            source_url,
+            usage_terms,
+            boundary_source_url,
+            boundary_usage_terms,
+        } => audit::run(audit::AuditOptions {
+            input,
+            output,
+            schedule_column,
+            latitude_column,
+            longitude_column,
+            admin_column,
+            boundaries,
+            boundary_name_property,
+            source_url,
+            usage_terms,
+            boundary_source_url,
+            boundary_usage_terms,
+        })?,
+        Command::Ach { input, output } => ach::run(&input, &output)?,
     }
     Ok(())
 }
@@ -183,10 +270,7 @@ fn check_content_length(response: &Response) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-fn check_robots(
-    client: &Client,
-    url: &Url,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn check_robots(client: &Client, url: &Url) -> Result<(), Box<dyn std::error::Error>> {
     let mut robots_url = url.clone();
     robots_url.set_path("/robots.txt");
     robots_url.set_query(None);
@@ -267,9 +351,8 @@ fn normalize_whitespace(text: &str) -> String {
 }
 
 fn list_evidence(db: &Connection) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stmt = db.prepare(
-        "SELECT id, collected_at, title, url FROM evidence ORDER BY id DESC",
-    )?;
+    let mut stmt =
+        db.prepare("SELECT id, collected_at, title, url FROM evidence ORDER BY id DESC")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -321,8 +404,18 @@ fn write_report(
         },
     )?;
 
-    let (source_url, final_url, extracted_text, collected_at, sha256, bytes,
-         content_type, snapshot_path, case_label, title) = evidence;
+    let (
+        source_url,
+        final_url,
+        extracted_text,
+        collected_at,
+        sha256,
+        bytes,
+        content_type,
+        snapshot_path,
+        case_label,
+        title,
+    ) = evidence;
 
     let mut report = String::new();
     report.push_str("# OSINT Evidence Report\n\n");
@@ -344,7 +437,9 @@ fn write_report(
     report.push_str(&extracted_text);
     report.push_str("\n\n## Method and limitations\n\n");
     report.push_str("- Collected from the public HTTP response allowed by robots.txt.\n");
-    report.push_str("- HTML text was extracted automatically and may omit layout, images, or embedded media.\n");
+    report.push_str(
+        "- HTML text was extracted automatically and may omit layout, images, or embedded media.\n",
+    );
     report.push_str("- Verify claims against the preserved snapshot and the original source.\n");
 
     fs::write(output, report)?;
